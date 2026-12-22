@@ -1,0 +1,4 @@
+__pycache__/
+*.pyc
+extractorx-out/
+.DS_Store

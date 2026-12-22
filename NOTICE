@@ -1,0 +1,5 @@
+This project vendors tsaf.py from djay-pro-autohotcue
+(https://github.com/dip-proto/djay-pro-autohotcue), MIT License,
+Copyright (c) 2026 payne0420. The vendored file retains its original
+license header where present; this project's MIT license (LICENSE)
+covers all other files.
