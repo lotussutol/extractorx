@@ -47,7 +47,19 @@ strictly read-only and exports every track's section cue points to JSON / CSV.
 | Platform | djay Pro version | Status |
 |---|---|---|
 | macOS 15 (Apple Silicon) | djay Pro 6.0.x | ✅ tested |
-| Windows (Microsoft Store) | djay Pro 6 | ⚠️ path supported, **untested** — reports welcome |
+| Windows 11 (Microsoft Store) | djay Pro 6 (Store pkg `59BEBC1A.djay_e3tqh12mt5rj6`) | ✅ tested (v0.2.1) |
+
+**Windows note:** the Store edition keeps `MediaLibrary.db` in
+`%USERPROFILE%\Music\djay\djay Media Library\` — the same convention as macOS —
+while its analysis cache (`.djayMetadata` files, encrypted DJMD) lives under
+`%LOCALAPPDATA%\Packages\59BEBC1A.djay_e3tqh12mt5rj6\LocalCache\...\djay\Metadata\`.
+Windows TSAF blobs are **version 3** and add an extra tag (`0x14`, an 8-byte-aligned
+IEEE double); the vendored parser handles both v2 (macOS) and v3 (Windows).
+
+**Duplicates in your output?** djay's database accumulates leftover entries
+(streamed/cloud items, prior-import residue) that are *not* in your visible
+library. ExtractorX v0.2.1+ filters automatically to your largest playlist
+(typically named "All"); pass `--dj-playlist "Name"` explicitly if needed.
 
 *(screenshots coming here — djay settings → Magic Cue Points; the Generate dialog)*
 

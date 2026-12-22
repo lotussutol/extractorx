@@ -44,14 +44,10 @@ def default_db_path() -> Path | None:
         p = home / "Music/djay/djay Media Library.djayMediaLibrary/MediaLibrary.db"
         return p if p.exists() else None
     if platform.system() == "Windows":
-        local = os.environ.get("LOCALAPPDATA")
-        if local:
-            p = (Path(local) /
-                 "Packages/59BEBC1A.djayPro_e3tqh12mt5rj6/LocalState/"
-                 "Library/Algoriddim/djay Media Library.djayMediaLibrary/MediaLibrary.db")
-            if p.exists():
-                return p
-        # non-store installs may differ; let the user pass --db
+        p = home / "Music/djay/djay Media Library/MediaLibrary.db"
+        if p.exists():
+            return p
+        # non-store/unusual layouts may differ; let the user pass --db
         return None
     # Linux: no known install; user must pass --db
     return None
@@ -128,14 +124,91 @@ def open_db_readonly(db_path: Path) -> sqlite3.Connection:
     return sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
 
 
-def extract(db_path: Path) -> dict:
+def extract(db_path: Path, playlist: str | None = None) -> dict:
     con = open_db_readonly(db_path)
 
     tracks: dict[str, dict] = {}
 
+    # ---- playlist membership filter -------------------------------------
+    # djay's database accumulates leftover entries (streamed/cloud items,
+    # prior-import residue) that are NOT in the user's visible library.
+    # The authoritative membership list lives in mediaItemPlaylists as
+    # ADCMediaItemPlaylist objects with an itemUUIDs list. Restricting to a
+    # playlist's membership keeps the extraction honest.
+    member_uuids: set[str] | None = None
+    playlist_seen: list[tuple[str, int]] = []
+    media_item_keys: set[str] = set()  # mediaItemUUIDs from playlist-item rows
+    try:
+        # Resolve playlist membership: mediaItemPlaylists holds named playlists whose
+        # itemUUIDs reference ADCMediaItemPlaylistItem rows; each item row maps to a
+        # mediaItemUUID — the 32-hex key used across all track collections.
+        pl_item_maps: dict[str, set[str]] = {}  # playlistUUID -> mediaItemUUIDs
+        for key, blob in con.execute(
+                "SELECT key, data FROM database2 WHERE collection='mediaItemPlaylistItems'"):
+            try:
+                root = parse_blob(blob)
+            except Exception:
+                continue
+            for o in walk_objects(root):
+                if isinstance(o, tsaf.Obj) and o.classname == "ADCMediaItemPlaylistItem":
+                    d = {k: _unwrap(v) for k, v in o.fields}
+                    pu, mi = d.get("playlistUUID"), d.get("mediaItemUUID")
+                    if isinstance(pu, str) and isinstance(mi, str):
+                        pl_item_maps.setdefault(pu, set()).add(mi)
+
+        for (blob,) in con.execute(
+                "SELECT data FROM database2 WHERE collection='mediaItemPlaylists'"):
+            try:
+                root = parse_blob(blob)
+            except Exception:
+                continue
+            for o in walk_objects(root):
+                if isinstance(o, tsaf.Obj) and o.classname == "ADCMediaItemPlaylist":
+                    d = {k: _unwrap(v) for k, v in o.fields}
+                    name = d.get("name")
+                    puuid = d.get("uuid")
+                    item_uuids = d.get("itemUUIDs")
+                    if not isinstance(item_uuids, list):
+                        continue  # container/root node
+                    members = pl_item_maps.get(puuid, set())
+                    playlist_seen.append((str(name), len(members)))
+                    if playlist and name == playlist:
+                        media_item_keys = set(members)
+        if playlist and not media_item_keys:
+            # fallback: playlist rows store itemUUIDs directly as media keys on
+            # some versions — try them lowercased/unhyphenated
+            for (blob,) in con.execute(
+                    "SELECT data FROM database2 WHERE collection='mediaItemPlaylists'"):
+                try:
+                    root = parse_blob(blob)
+                except Exception:
+                    continue
+                for o in walk_objects(root):
+                    if isinstance(o, tsaf.Obj) and o.classname == "ADCMediaItemPlaylist":
+                        d = {k: _unwrap(v) for k, v in o.fields}
+                        if d.get("name") != playlist:
+                            continue
+                        for u in d.get("itemUUIDs") or []:
+                            if isinstance(u, str):
+                                media_item_keys.add(u.replace("-", "").lower())
+    except Exception:
+        pass
+
+    if playlist and not media_item_keys:
+        avail = ", ".join(f"{n} ({m})" for n, m in playlist_seen) or "(none found)"
+        raise SystemExit(f"playlist {playlist!r} not found in this database. "
+                         f"Playlists present: {avail}")
+
+    member_uuids = media_item_keys or None
+
+    def keep(key: str) -> bool:
+        return member_uuids is None or key in member_uuids
+
     # titles / artists / duration / isrc
     for key, blob in con.execute(
             "SELECT key, data FROM database2 WHERE collection='mediaItemTitleIDs'"):
+        if not keep(key):
+            continue
         try:
             d = {k: _unwrap(v) for k, v in parse_blob(blob).fields}
         except Exception:
@@ -150,6 +223,8 @@ def extract(db_path: Path) -> dict:
     # BPM + key
     for key, blob in con.execute(
             "SELECT key, data FROM database2 WHERE collection='mediaItemAnalyzedData'"):
+        if not keep(key):
+            continue
         try:
             d = {k: _unwrap(v) for k, v in parse_blob(blob).fields}
         except Exception:
@@ -173,6 +248,8 @@ def extract(db_path: Path) -> dict:
     # items: year + genre uuids
     for key, blob in con.execute(
             "SELECT key, data FROM database2 WHERE collection='mediaItems'"):
+        if not keep(key):
+            continue
         try:
             d = {k: _unwrap(v) for k, v in parse_blob(blob).fields}
         except Exception:
@@ -188,6 +265,8 @@ def extract(db_path: Path) -> dict:
     # local file locations (for rekordbox Location URLs)
     for key, blob in con.execute(
             "SELECT key, data FROM database2 WHERE collection='localMediaItemLocations'"):
+        if not keep(key):
+            continue
         try:
             root = parse_blob(blob)
         except Exception:
@@ -208,6 +287,8 @@ def extract(db_path: Path) -> dict:
     cue_total = 0
     for key, blob in con.execute(
             "SELECT key, data FROM database2 WHERE collection='mediaItemUserData'"):
+        if not keep(key):
+            continue
         if b"ADCCuePoint" not in blob:
             continue
         try:
@@ -276,6 +357,12 @@ def main() -> int:
                     help="[rekordbox] playlist name to file the tracks under")
     ap.add_argument("--min-cues", type=int, default=1,
                     help="only include tracks with at least N section cues in cues.json")
+    ap.add_argument("--dj-playlist", type=str, default=None,
+                    help="[enumeration] restrict extraction to the members of this djay "
+                         "playlist (e.g. \"All\"). Recommended: djay's database keeps "
+                         "leftover streamed/cloud entries not in your library; without "
+                         "this filter they appear as phantom/duplicate tracks. If omitted, "
+                         "the largest non-root playlist is used automatically.")
     args = ap.parse_args()
 
     db = args.db or default_db_path()
@@ -285,7 +372,31 @@ def main() -> int:
                  "Windows Store: %LOCALAPPDATA%\\Packages\\59BEBC1A.djayPro_e3tqh12mt5rj6"
                  "\\LocalState\\Library\\Algoriddim\\...)")
     print(f"reading {db} (read-only) ...")
-    data = extract(db)
+    playlist = args.dj_playlist
+    if playlist is None:
+        # auto-pick: largest non-root playlist (djay's "All" or equivalent)
+        best, best_n = None, -1
+        try:
+            con_ro = open_db_readonly(db)
+            for (blob,) in con_ro.execute(
+                    "SELECT data FROM database2 WHERE collection='mediaItemPlaylists'"):
+                try:
+                    root = parse_blob(blob)
+                except Exception:
+                    continue
+                for o in walk_objects(root):
+                    if isinstance(o, tsaf.Obj) and o.classname == "ADCMediaItemPlaylist":
+                        d = {k: _unwrap(v) for k, v in o.fields}
+                        uuids = d.get("itemUUIDs")
+                        if isinstance(uuids, list) and len(uuids) > best_n:
+                            best, best_n = d.get("name"), len(uuids)
+            con_ro.close()
+        except Exception:
+            pass
+        playlist = best
+        if playlist:
+            print(f"  using djay playlist {playlist!r} ({best_n} tracks) as the library filter")
+    data = extract(db, playlist=playlist)
     print(f"  djay tracks:            {data['djay_tracks']}")
     print(f"  with section cues:      {data['tracks_with_section_cues']}")
     print(f"  section cue points:     {data['section_cue_total']}")

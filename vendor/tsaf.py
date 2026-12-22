@@ -77,6 +77,7 @@ TAG_FALSE = 0x0E
 TAG_INT8 = 0x0F
 TAG_INT16 = 0x10
 TAG_INT32 = 0x11
+TAG_F64_V3 = 0x14
 TAG_F32 = 0x13
 TAG_DATA = 0x15
 TAG_OSET = 0x19
@@ -305,6 +306,11 @@ class _Reader:
             if idx >= len(self.strings):
                 raise ParseError(f"string backref {idx} out of range")
             return self.strings[idx]
+        if tag == TAG_F64_V3:  # 0x14 — TSAF v3 (Windows djay Pro 6): IEEE double, 8-byte aligned.
+            # v3 doubles are NOT back-reference containers (unlike v2 TAG_F64), so return a
+            # plain float — registering an F64 here inflates the container count and breaks parse().
+            self.align(8)
+            return struct.unpack("<d", self.raw(8))[0]
         if tag == TAG_F32:
             self.align(4)
             return F32(self.raw(4))
