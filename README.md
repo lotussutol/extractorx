@@ -70,9 +70,36 @@ Outputs (to `--out`, default `./extractorx-out/`):
 | `section_cues.json` | one record per track: artist, title, duration, BPM, genre, section cues |
 | `djay_library_full.json` | everything found, including tracks without cues and metadata summary |
 | `section_cues.csv` | flat one-row-per-cue spreadsheet |
+| `extractorx_rekordbox.xml` | **rekordbox-compatible library XML** (`--format rekordbox` or `all`) |
 
 Everything is **strictly read-only**: the database is opened with SQLite's
 immutable read-only URI, safe to run while djay Pro is open (WAL mode).
+
+## Importing into other DJ software
+
+`--format rekordbox` writes a **Pioneer rekordbox-compatible XML**: every
+section cue becomes a named Memory Cue (`Intro`, `Verse`, `Chorus`, `Outro`, …)
+with BPM, genre, duration, and file location. rekordbox imports it via
+*File → Import → Library* (or the XML export/import bridge); Traktor, VirtualDJ,
+Mixxx and others consume the same format through converters.
+
+```bash
+python3 extractorx/extractorx.py --format rekordbox \
+    --media-root "/Volumes/YourMusicDisk/" \
+    --playlist "TrackSense Sections"
+```
+
+`--media-root` rewrites the file paths inside the XML: the database stores
+*where the audio lived on the machine running djay*, so point it at the root
+of your music collection on the rekordbox machine and the imported tracks will
+link to the right files. Without it, the XML keeps djay's original paths.
+
+Notes:
+- Section cues are exported as **Memory Cues** (not hot cues) so they never
+  overwrite your 8 hot-cue slots; each carries the section name.
+- `--playlist` files everything under one playlist node for one-click import.
+- Import behavior varies by rekordbox version — verify one playlist first.
+
 
 ## Where the database lives
 

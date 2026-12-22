@@ -23,6 +23,7 @@ import os
 import platform
 import sqlite3
 import sys
+import urllib.parse
 from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
@@ -184,6 +185,24 @@ def extract(db_path: Path) -> dict:
             if names:
                 t["genre"] = names[0]
 
+    # local file locations (for rekordbox Location URLs)
+    for key, blob in con.execute(
+            "SELECT key, data FROM database2 WHERE collection='localMediaItemLocations'"):
+        try:
+            root = parse_blob(blob)
+        except Exception:
+            continue
+        for o in walk_objects(root):
+            if isinstance(o, tsaf.Obj):
+                d = {k: _unwrap(v) for k, v in o.fields}
+                uris = d.get("sourceURIs")
+                if isinstance(uris, list) and uris:
+                    u = uris[0]
+                    if isinstance(u, str) and u.startswith("file://"):
+                        t = tracks.setdefault(key, {"uuid": key})
+                        t["file_path"] = urllib.parse.unquote(u[len("file://"):])
+                        break
+
     # section cue points (the TrackSense / Magic Cue payload)
     cue_tracks = 0
     cue_total = 0
@@ -246,7 +265,15 @@ def main() -> int:
                     help="path to MediaLibrary.db (default: auto-locate)")
     ap.add_argument("--out", type=Path, default=Path("extractorx-out"),
                     help="output directory (default: ./extractorx-out)")
-    ap.add_argument("--format", choices=["json", "csv", "both"], default="json")
+    ap.add_argument("--format", choices=["json", "csv", "rekordbox", "all"],
+                    default="json",
+                    help="output format(s): json, csv, rekordbox XML, or all")
+    ap.add_argument("--media-root", type=str, default=None,
+                    help="[rekordbox] rewrite cue file paths to this root, so "
+                         "rekordbox finds the audio where IT lives (e.g. where "
+                         "your rekordbox library points)")
+    ap.add_argument("--playlist", type=str, default="ExtractorX Section Cues",
+                    help="[rekordbox] playlist name to file the tracks under")
     ap.add_argument("--min-cues", type=int, default=1,
                     help="only include tracks with at least N section cues in cues.json")
     args = ap.parse_args()
@@ -267,7 +294,7 @@ def main() -> int:
 
     args.out.mkdir(parents=True, exist_ok=True)
 
-    if args.format in ("json", "both"):
+    if args.format in ("json", "all"):
         full = args.out / "djay_library_full.json"
         full.write_text(json.dumps(data, indent=1, ensure_ascii=False))
         cueonly = {
@@ -286,7 +313,7 @@ def main() -> int:
         print(f"wrote {full}")
         print(f"wrote {args.out / 'section_cues.json'}")
 
-    if args.format in ("csv", "both"):
+    if args.format in ("csv", "all"):
         csv_path = args.out / "section_cues.csv"
         with csv_path.open("w", newline="", encoding="utf-8") as f:
             w = csv.writer(f)
@@ -297,6 +324,16 @@ def main() -> int:
                                 t.get("bpm"), c["section"], c["time_s"], c["end_s"]])
         print(f"wrote {csv_path}")
 
+    if args.format in ("rekordbox", "all"):
+        # import the exporter lazily so the json/csv path has zero extra deps
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        from rekordbox import write_rekordbox
+        rb = write_rekordbox(data, args.out / "extractorx_rekordbox.xml",
+                             media_root=args.media_root,
+                             playlist_name=args.playlist)
+        n_tracks = data.get("tracks_with_section_cues", 0)
+        print(f"wrote {rb} ({n_tracks} tracks with section cues; "
+              f"use --media-root if rekordbox can't find the audio)")
     return 0
 
 
