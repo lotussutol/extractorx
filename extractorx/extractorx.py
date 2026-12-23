@@ -21,6 +21,7 @@ import csv
 import json
 import os
 import platform
+import re
 import sqlite3
 import sys
 import urllib.parse
@@ -124,6 +125,12 @@ def open_db_readonly(db_path: Path) -> sqlite3.Connection:
     return sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
 
 
+def _norm_key(u: str) -> str:
+    """Normalize any uuid casing/format to the 32-hex key form used by
+    collection keys (compare normalized on BOTH sides)."""
+    return re.sub(r"[^0-9a-fA-F]", "", u).lower() if u else ""
+
+
 def extract(db_path: Path, playlist: str | None = None) -> dict:
     con = open_db_readonly(db_path)
 
@@ -138,6 +145,8 @@ def extract(db_path: Path, playlist: str | None = None) -> dict:
     member_uuids: set[str] | None = None
     playlist_seen: list[tuple[str, int]] = []
     media_item_keys: set[str] = set()  # mediaItemUUIDs from playlist-item rows
+    discovery_failed: str | None = None
+
     try:
         # Resolve playlist membership: mediaItemPlaylists holds named playlists whose
         # itemUUIDs reference ADCMediaItemPlaylistItem rows; each item row maps to a
@@ -154,7 +163,7 @@ def extract(db_path: Path, playlist: str | None = None) -> dict:
                     d = {k: _unwrap(v) for k, v in o.fields}
                     pu, mi = d.get("playlistUUID"), d.get("mediaItemUUID")
                     if isinstance(pu, str) and isinstance(mi, str):
-                        pl_item_maps.setdefault(pu, set()).add(mi)
+                        pl_item_maps.setdefault(pu, set()).add(_norm_key(mi))
 
         for (blob,) in con.execute(
                 "SELECT data FROM database2 WHERE collection='mediaItemPlaylists'"):
@@ -176,7 +185,7 @@ def extract(db_path: Path, playlist: str | None = None) -> dict:
                         media_item_keys = set(members)
         if playlist and not media_item_keys:
             # fallback: playlist rows store itemUUIDs directly as media keys on
-            # some versions — try them lowercased/unhyphenated
+            # some versions — normalize them the same way
             for (blob,) in con.execute(
                     "SELECT data FROM database2 WHERE collection='mediaItemPlaylists'"):
                 try:
@@ -190,19 +199,28 @@ def extract(db_path: Path, playlist: str | None = None) -> dict:
                             continue
                         for u in d.get("itemUUIDs") or []:
                             if isinstance(u, str):
-                                media_item_keys.add(u.replace("-", "").lower())
-    except Exception:
-        pass
+                                media_item_keys.add(_norm_key(u))
+    except Exception as exc:
+        # Fail CLOSED (Demerzel finding 2): a broken membership lookup must not
+        # silently degrade to unfiltered extraction. Named playlists hard-fail;
+        # auto mode surfaces the failure to the caller (handled in main()).
+        discovery_failed = str(exc)[:200]
 
-    if playlist and not media_item_keys:
+    if playlist and playlist != "!" and not media_item_keys and discovery_failed is None:
         avail = ", ".join(f"{n} ({m})" for n, m in playlist_seen) or "(none found)"
         raise SystemExit(f"playlist {playlist!r} not found in this database. "
                          f"Playlists present: {avail}")
+    if playlist and playlist != "!" and discovery_failed is not None:
+        raise SystemExit(
+            f"ERROR: playlist discovery failed ({discovery_failed}). "
+            "Refusing to extract unfiltered — use --no-dj-playlist to override.")
 
     member_uuids = media_item_keys or None
 
     def keep(key: str) -> bool:
-        return member_uuids is None or key in member_uuids
+        # collection keys are already 32-hex lowercase; normalize defensively
+        # so membership comparison is format-proof (Demerzel finding 3)
+        return member_uuids is None or _norm_key(key) in member_uuids
 
     # titles / artists / duration / isrc
     for key, blob in con.execute(
@@ -361,21 +379,32 @@ def main() -> int:
                     help="[enumeration] restrict extraction to the members of this djay "
                          "playlist (e.g. \"All\"). Recommended: djay's database keeps "
                          "leftover streamed/cloud entries not in your library; without "
-                         "this filter they appear as phantom/duplicate tracks. If omitted, "
-                         "the largest non-root playlist is used automatically.")
+                         "a filter they appear as phantom/duplicate tracks. If omitted, "
+                         "the largest playlist is chosen automatically. Use "
+                         "--no-dj-playlist to extract every database row (raw mode).")
+    ap.add_argument("--no-dj-playlist", action="store_true",
+                    help="[enumeration] disable the playlist filter and enumerate all "
+                         "database rows, including leftover/streamed entries")
     args = ap.parse_args()
+    if args.no_dj_playlist and args.dj_playlist:
+        ap.error("--dj-playlist and --no-dj-playlist are mutually exclusive")
+    if args.dj_playlist is not None and not args.dj_playlist.strip():
+        ap.error("--dj-playlist requires a non-empty playlist name "
+                 "(an empty name would silently disable the filter)")
 
     db = args.db or default_db_path()
     if not db or not db.exists():
         ap.error("MediaLibrary.db not found. Pass --db /path/to/MediaLibrary.db "
                  "(macOS: ~/Music/djay/djay Media Library.djayMediaLibrary/MediaLibrary.db; "
-                 "Windows Store: %LOCALAPPDATA%\\Packages\\59BEBC1A.djayPro_e3tqh12mt5rj6"
-                 "\\LocalState\\Library\\Algoriddim\\...)")
+                 "Windows (Store): C:\\Users\\<you>\\Music\\djay\\djay Media Library\\MediaLibrary.db)")
     print(f"reading {db} (read-only) ...")
-    playlist = args.dj_playlist
+    playlist = "!" if args.no_dj_playlist else args.dj_playlist
     if playlist is None:
-        # auto-pick: largest non-root playlist (djay's "All" or equivalent)
+        # auto-pick: largest playlist (djay's user library, typically "All").
+        # djay's root playlist container has no itemUUIDs list, so it never
+        # competes here. This is the LARGEST playlist, not "non-root".
         best, best_n = None, -1
+        discovery_failed = None
         try:
             con_ro = open_db_readonly(db)
             for (blob,) in con_ro.execute(
@@ -391,12 +420,31 @@ def main() -> int:
                         if isinstance(uuids, list) and len(uuids) > best_n:
                             best, best_n = d.get("name"), len(uuids)
             con_ro.close()
-        except Exception:
-            pass
+        except Exception as exc:
+            discovery_failed = str(exc)[:200]
+        if discovery_failed is not None:
+            # Fail CLOSED (Demerzel finding 2): without a filter, djay's leftover
+            # streamed/cloud rows reappear as phantom/duplicate tracks. Require
+            # an explicit opt-out instead of silently going unfiltered.
+            raise SystemExit(
+                f"ERROR: could not auto-discover the djay playlist filter ({discovery_failed}).\n"
+                "Unfiltered extraction would include phantom/duplicate entries. Retry, or "
+                "pass an explicit --dj-playlist \"NAME\", or opt out knowingly with "
+                "--no-dj-playlist.")
         playlist = best
         if playlist:
             print(f"  using djay playlist {playlist!r} ({best_n} tracks) as the library filter")
-    data = extract(db, playlist=playlist)
+        else:
+            raise SystemExit(
+                "ERROR: no djay playlists found in this database.\n"
+                "Unfiltered extraction would include phantom/duplicate entries. Pass an "
+                "explicit --dj-playlist \"NAME\", or opt out knowingly with --no-dj-playlist.")
+    if args.no_dj_playlist:
+        data = extract(db, playlist=None)
+        print("  playlist filter DISABLED (--no-dj-playlist): raw enumeration, "
+              "phantom/duplicate entries possible")
+    else:
+        data = extract(db, playlist=playlist)
     print(f"  djay tracks:            {data['djay_tracks']}")
     print(f"  with section cues:      {data['tracks_with_section_cues']}")
     print(f"  section cue points:     {data['section_cue_total']}")

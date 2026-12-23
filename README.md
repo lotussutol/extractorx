@@ -34,9 +34,11 @@ strictly read-only and exports every track's section cue points to JSON / CSV.
 
    ⚠️ **This matters.** The cue *mode* changes what gets persisted:
    - `Auto` mode writes **full song structure** (Intro / Verse / Chorus / Bridge /
-     **Outro** / Instrumental) — in our 1,100-track test this yielded section cues
-     for **1,253 tracks with 1,025 Outro cues**.
-   - `Vocal` mode writes only vocal-boundary posts — only **302 Outro cues**.
+     **Outro** / Instrumental) — in our 1,118-track test library (playlist-scoped)
+     this yielded section cues for **1,116 tracks with 1,060 Outro cues** (~82%
+     of tracks got an Outro).
+   - `Vocal` mode writes only vocal-boundary posts — Outro coverage dropped to
+     roughly **a quarter of tracks** in the same library.
    - Cues are written to the database **when generation runs**, not while browsing.
      If your JSON comes back empty, run the generation once, then re-run ExtractorX.
 
@@ -118,7 +120,7 @@ Notes:
 | Platform | Path |
 |---|---|
 | macOS | `~/Music/djay/djay Media Library.djayMediaLibrary/MediaLibrary.db` |
-| Windows (Store) | `%LOCALAPPDATA%\Packages\59BEBC1A.djayPro_e3tqh12mt5rj6\LocalState\Library\Algoriddim\djay Media Library.djayMediaLibrary\MediaLibrary.db` |
+| Windows (Store) | `C:\Users\<you>\Music\djay\djay Media Library\MediaLibrary.db` (same Music-folder convention as macOS; see the Windows note above) |
 
 ## How it works (the interesting bit)
 
@@ -149,6 +151,13 @@ The TSAF decoding is powered by a vendored copy of the MIT-licensed parser from
   officially documented (community mappings disagree).
 - The encrypted per-track `DJMD` metadata cache (waveforms, beatgrids, deep
   analysis) is **not** decoded — only the plaintext database tier.
+- **Windows/TSAF-v3 support is parse-only**: blobs containing the v3 `0x14`
+  double tag decode correctly, but the experimental TSAF writer cannot yet
+  re-serialize them (ExtractorX only ever reads; re-exported TSAF is not a
+  supported output).
+- The playlist auto-filter picks the **largest** playlist in the database
+  (normally the user's full library, e.g. "All"). If you maintain multiple
+  large playlists and want a specific one, pass `--dj-playlist "Name"`.
 - If djay Pro changes its internal format in an update, this tool may need a
   matching update. Open an issue with your djay version.
 
